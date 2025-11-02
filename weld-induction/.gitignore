@@ -1,0 +1,13 @@
+# Ignore contents of top-level volatile dirs, keep the dirs themselves
+/checkpoints/**
+!/checkpoints/.gitkeep
+
+/log/**
+!/log/.gitkeep
+
+/output/**
+!/output/.gitkeep
+
+# Ignore everything under runs/, keep only the top-level runs directory
+/runs/**
+!/runs/.gitkeep
