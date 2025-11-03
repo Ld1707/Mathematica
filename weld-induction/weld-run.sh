@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
-# weld-run  REV:r5
-# Runs .wls step scripts in order with per-run dirs and optional verbose tee.
-# -r <run_dir>   : create and cd into this run directory first (preserve checkpoints/)
-# -s "<list>"    : space-separated script names (from ./scripts at CALL SITE)
-# -ckp <file>    : optional starting checkpoint (relative to run dir unless absolute)
-# -o | -l <log>  : log file name under run_dir/log (default run.log)
-# -v             : verbose; stream to screen while logging
-# -kill          : send SIGINT to the currently running Wolfram process recorded in .current-run
-# -h             : help
+# weld-run  REV:r8
+# Run a list of .wls step scripts in order, with per-run directories and live logging.
 #
-# Notes:
-# * scripts/ lives in the CALL SITE (where you invoke weld-run).
-# * .current-run is written in the CALL SITE and contains the Wolfram PID.
+# Changes in r8:
+# - Always performs a pre-run hard kill of ALL Wolfram-related processes using the exact sequence requested.
+# - `-kill` option runs only that hard kill sequence and exits.
+# - Removed reliance on .current-run PID file.
 
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-weld-run  REV:r5
+weld-run  REV:r8
 
 Usage:
   weld-run -r <run_dir> -s "step01.wls step02.wls" [-ckp checkpoints/foo.mx] [-o run.log] [-v]
@@ -25,12 +19,24 @@ Usage:
   weld-run -kill
   weld-run -h
 
+Options:
+  -r <run_dir>   Run directory. If missing it is created, then cd into it.
+                 If omitted, the current launch directory is used.
+  -s "<list>"    Space separated .wls script names located in ./scripts at the call site.
+  -ckp <file>    Optional starting checkpoint .mx. Relative paths resolved under the run dir.
+                 This script clears run_dir/checkpoints/* at start of run.
+  -o | -l <log>  Log file name under run_dir/log. Default run.log.
+  -v             Verbose. Stream output to screen while writing the log.
+  -kill          Force kill all Wolfram-related processes (see below) and exit.
+  -h             Help.
+
 Behavior:
-  - If -r is given and does not exist, it is created, then cd into it.
-  - Run dir contains: log/ (cleaned), output/ (cleaned), checkpoints/ (preserved).
-  - scripts/ is read from the call site directory (next to weld-run).
-  - The PID of the active Wolfram run is saved to CALL_SITE/.current-run.
-  - `weld-run -kill` sends SIGINT to that PID (graceful interrupt).
+  - scripts/ is read from the call site directory (where you invoke weld-run).
+  - At start of every run, contents of output/, log/, and checkpoints/ are deleted under the run dir.
+  - Before launching any Wolfram step, a hard kill is issued with:
+      ps -auxww | grep -i "wolfram" | awk '{print $2}' | xargs kill -9
+  - After each step, the newest .mx in checkpoints/ becomes the next RUN_CKP.
+
 USAGE
 }
 
@@ -60,33 +66,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 CALL_ROOT="$(pwd)"
-CURRENT_FILE="$CALL_ROOT/.current-run"
 SCRIPTS_DIR="$CALL_ROOT/scripts"
 
-# -kill: interrupt current run and exit
+# -kill: run the exact hard-kill sequence and exit
 if [[ $KILLONLY -eq 1 ]]; then
-  if [[ ! -f "$CURRENT_FILE" ]]; then
-    echo "No .current-run file at $CURRENT_FILE"
-    exit 1
-  fi
-  pid="$(cat "$CURRENT_FILE" 2>/dev/null || true)"
-  if [[ -z "${pid:-}" ]]; then
-    echo "Empty .current-run"
-    exit 1
-  fi
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -INT "$pid"
-    echo "Sent SIGINT to Wolfram PID $pid"
-    exit 0
-  else
-    echo "PID $pid not running. Removing .current-run."
-    rm -f "$CURRENT_FILE"
-    exit 1
-  fi
+  # shellcheck disable=SC2009
+  ps -auxww | grep -i "wolfram" | awk '{print $2}' | xargs kill -9 2>/dev/null || true
+  exit 0
 fi
 
-# Validate scripts dir and list
-[[ -d "$SCRIPTS_DIR" ]] || { echo "Missing scripts folder at $SCRIPTS_DIR" >&2; exit 1; }
+# Validate required pieces
+[[ -d "$SCRIPTS_DIR" ]] || { echo "Error: missing scripts folder at $SCRIPTS_DIR" >&2; exit 1; }
 [[ -n "$SCRIPTS" ]] || { echo "Error: no scripts specified. Use -s \"step1.wls step2.wls\"" >&2; usage; exit 1; }
 
 # Prepare and cd into run dir
@@ -98,17 +88,23 @@ else
   RUN_DIR="$CALL_ROOT"
 fi
 
-# Standard subfolders
+# Subfolders under run dir
 LOG_DIR="$RUN_DIR/log"
 OUT_DIR="$RUN_DIR/output"
 CKP_DIR="$RUN_DIR/checkpoints"
+mkdir -p "$LOG_DIR" "$OUT_DIR" "$CKP_DIR"
 
-# Preserve checkpoints; clean log/output only
-mkdir -p "$CKP_DIR"
-rm -rf "$OUT_DIR" "$LOG_DIR" 2>/dev/null || true
-mkdir -p "$OUT_DIR" "$LOG_DIR"
+# Clear contents of log, output, checkpoints at start of run (keep dirs)
+for d in "$LOG_DIR" "$OUT_DIR" "$CKP_DIR"; do
+  if [[ -d "$d" ]]; then
+    find "$d" -mindepth 1 -exec rm -rf {} + 2>/dev/null || true
+  else
+    mkdir -p "$d"
+  fi
+done
+mkdir -p "$OUT_DIR/plots"
 
-# Resolve checkpoint path under RUN_DIR if relative
+# Resolve checkpoint path
 if [[ -n "$CKP" && "$CKP" != /* ]]; then
   CKP="$RUN_DIR/$CKP"
 fi
@@ -117,13 +113,13 @@ RUN_CKP="${CKP:-}"
 LOG_PATH="$LOG_DIR/$LOGFILE"
 : > "$LOG_PATH"
 
-# Launcher (use xvfb if headless and available)
+# Pick launcher
 LAUNCH="wolframscript"
 if [[ -z "${DISPLAY:-}" ]] && command -v xvfb-run >/dev/null 2>&1; then
   LAUNCH="xvfb-run -a wolframscript"
 fi
 
-# Header
+# Write header
 {
   echo "Call root: $CALL_ROOT"
   echo "Scripts dir: $SCRIPTS_DIR"
@@ -131,39 +127,41 @@ fi
   echo "Log: $LOG_PATH"
   [[ -n "$RUN_CKP" ]] && echo "Initial checkpoint: $RUN_CKP"
   echo "Start: $(date -Is)"
-  echo "RUNNER_PID=$$  PARENT_PID=$PPID"
+  echo "Cleanup: cleared contents of log/, output/, checkpoints/"
+  echo "Pre-run: issuing hard kill to all Wolfram-related processes"
 } >> "$LOG_PATH"
+
+# Always perform the requested hard kill BEFORE starting
+# shellcheck disable=SC2009
+ps -auxww | grep -i "wolfram" | awk '{print $2}' | xargs kill -9 2>/dev/null || true
 
 export RUN_DIR LOG_DIR OUT_DIR CKP_DIR SCRIPTS_DIR
 export RUN_CKP
 
-# Execute scripts sequentially
+# Helper: run with optional tee
+run_cmd() {
+  if [[ $VERBOSE -eq 1 ]]; then
+    eval "$*" 2>&1 | tee -a "$LOG_PATH"
+    return ${PIPESTATUS[0]}
+  else
+    eval "$*" >> "$LOG_PATH" 2>&1
+  fi
+}
+
+# Execute scripts in order
 for name in $SCRIPTS; do
   script_path="$SCRIPTS_DIR/$name"
-  [[ -f "$script_path" ]] || { echo "Missing script: $script_path" | tee -a "$LOG_PATH"; exit 1; }
+  if [[ ! -f "$script_path" ]]; then
+    echo "Missing script: $script_path" | tee -a "$LOG_PATH"
+    exit 1
+  fi
 
   { echo "== $(date -Is) RUN $name =="; echo "[cwd=$RUN_DIR]"; } >> "$LOG_PATH"
 
-  # Start Wolfram in background, capture PID, record to .current-run at CALL SITE
-  # Always append to run.log
-  $LAUNCH -script "$script_path" >> "$LOG_PATH" 2>&1 &
-  WPID=$!
-  echo "$WPID" > "$CURRENT_FILE"
-  echo "WOLFRAM_PID=$WPID" >> "$LOG_PATH"
+  # Run step (use -script for .wls files)
+  run_cmd "$LAUNCH -script \"$script_path\""
 
-  # If verbose, live stream the log while child runs
-  if [[ $VERBOSE -eq 1 ]]; then
-    # stream new lines only until the child exits
-    tail -n 0 -f "$LOG_PATH" --pid "$WPID" &
-    TAILPID=$!
-    wait "$WPID"
-    # tail exits when --pid ends, but ensure it is gone
-    kill "$TAILPID" >/dev/null 2>&1 || true
-  else
-    wait "$WPID"
-  fi
-
-  # Update latest checkpoint pointer
+  # After each step, set RUN_CKP to newest checkpoint if any
   latest_ckp="$(ls -1t "$CKP_DIR"/*.mx 2>/dev/null | head -n1 || true)"
   if [[ -n "$latest_ckp" ]]; then
     RUN_CKP="$latest_ckp"
@@ -174,7 +172,5 @@ for name in $SCRIPTS; do
   fi
 done
 
-# Cleanup .current-run when finished
-rm -f "$CURRENT_FILE" 2>/dev/null || true
 echo "End: $(date -Is)" >> "$LOG_PATH"
 [[ $VERBOSE -eq 1 ]] && echo "Log saved to: $LOG_PATH"

@@ -6,23 +6,12 @@
 (*HF Induction Welding a \.80\.94 Para-tactic Notebook*)
 (*REV: r14 *)
 
-(* ############################################################ *)
-(* Helper functions *)
-
-checkpointSave[tag_String, syms_: "Global`*"] := Module[{ck},
-  ck = FileNameJoin[{ckptDir, "state_" <> tag}];
-  DumpSave[ck <> ".mx", syms];
-  Print["Saved checkpoint: ", ck, ".mx"];
-];
-
-checkpointLoad[tag_String] := Module[{ck = FileNameJoin[{ckptDir, "state_" <> tag}]},
-  If[FileExistsQ[ck <> ".mx"], Get[ck <> ".mx"]; True, False]
-];
-(* ############################################################ *)
-
-
+SetDirectory[$InitialDirectory];
+outDir  = FileNameJoin[{$InitialDirectory, "output"}];
+ckptDir = FileNameJoin[{$InitialDirectory, "checkpoints"}];
 
 (* ::Input::Initialization:: *)
+
 $Line=0; 
 $HistoryLength=0;
 ClearSystemCache[];
@@ -43,10 +32,6 @@ runMode="preview";   (*"preview" or "accurate"*)
 
 If[!ValueQ[userSeed],userSeed=493978542];
 SeedRandom[userSeed];
-
-SetDirectory[$InitialDirectory];
-outDir  = FileNameJoin[{$InitialDirectory, "output"}];
-ckptDir = FileNameJoin[{outDir, "checkpoints"}];
 
 (*How aggressive each mode is*)
 profiles=<|
@@ -255,8 +240,8 @@ mesh = ToElementMesh[airBoundary, MeshOrder -> 1];
 airMesh = mesh;
 
 (* Optional but recommended: persist so later steps can reload even if symbols are local *)
-$airMeshPath = FileNameJoin[{outDir, "s6-airmesh.mx"}];
-DumpSave[$airMeshPath, airMesh];
+airMeshPath = FileNameJoin[{outDir, "s6-airmesh.mx"}];
+DumpSave[airMeshPath, airMesh];
 
 (* ::Section:: *)
 
@@ -410,10 +395,19 @@ Delete[g1];
 (* end of Step 13 *)
 
  Print["Saving checkpoint at step 13"]
- checkpointSave["s13"];
+ savePath = FileNameJoin[{ckptDir, "s13-checkpoint.mx"}];
 
-(* new script before Step 13 *)
-(* If[!checkpointLoad["s13"], Print["Missing checkpoint."]; Quit[1]]; *)
+ keepNames = Select[
+  Names["Global`*"],
+  ! StringMatchQ[#, "In*"|"Out*"|"$*"|"*Preview*"|"g*"|"*memQ*"|"*distFun*"|"*sizeFun*"] &
+ ];
+ syms = ToExpression /@ keepNames;
+
+ Block[{$HistoryLength = 0},              (* avoid huge In/Out history *)
+  DumpSave[savePath, syms]               (* pass the SYMBOL LIST *)
+ ];
+ Print["Saved checkpoint at step 13"]
+
 (* ############################################################ *)
 
 (* ::Section:: *)
@@ -440,9 +434,9 @@ Delete[g1];
      - Writes a preview image and saves the mesh
    ========================= *)
 
-Print["STEP 14 : Combined Domain Mesh"];
+  Print["STEP 14 : Combined Domain Mesh"];
 
-Block[{$PrePrint = (Short[#, 3] &)},
+  Block[{$PrePrint = (Short[#, 3] &)},
 
   (* ---- Helpers ---- *)
   ClearAll[auditMesh, safeTetNodeLists];
@@ -510,6 +504,7 @@ Block[{$PrePrint = (Short[#, 3] &)},
   (* ---- Initialize combinedMesh before any refinement ---- *)
   combinedMesh = airMesh;
 
+  Print["[STEP 14] RefineMesh"];
   (* ---- Optional refinement that honors sizing knobs ---- *)
   If[ValueQ[maxCellAir] && ValueQ[maxCellWorkB],
     sizeFun = Function[{x, y, z}, If[memQ[{x, y, z}], maxCellWorkB, maxCellAir]];
@@ -519,20 +514,32 @@ Block[{$PrePrint = (Short[#, 3] &)},
     ];
   ];
 
+  Print["[STEP 14] Validate mesh"];
   (* ---- Validate combined mesh ---- *)
   If[Head[combinedMesh] =!= ElementMesh || MeshCellCount[combinedMesh, 3] == 0,
     Print["[STEP 14] Combined mesh invalid after refine."]; Abort[]
   ];
 
+  Print["[STEP 14] Recompute nodes"];
   (* ---- Recompute nodes, barycenters, and markers on refined mesh ---- *)
   cCoords   = combinedMesh["Coordinates"];
   cTetNodes = safeTetNodeLists[combinedMesh];
   If[cTetNodes === {}, Print["[STEP 14] No 3D tets after refine."]; Abort[]];
 
+  Print["[STEP 14] cBary"];
   cBary   = Mean /@ (cCoords[[#]] & /@ cTetNodes);
   cInside = Map[Function[p, memQ[p] || RegionDistance[workpieceVolume, p] <= tol], cBary];
   cMarkers = If[TrueQ@# , 2, 1] & /@ cInside;
 
+  Print["[STEP 14] Guard markers"];
+  (* Guard: markers and tets must match 1:1 *)
+  If[Length[cMarkers] =!= Length[cTetNodes],
+    Print["[STEP 14] ERROR: marker length (", Length[cMarkers],
+        ") != number of tets (", Length[cTetNodes], "). Aborting."];
+    Abort[];
+  ];
+
+  Print["[STEP 14] TetrahedronElement"];
   (* ---- Rebuild a mesh that embeds MeshElementMarker ---- *)
   combinedMesh = ElementMesh[
     cCoords,
@@ -578,18 +585,22 @@ Block[{$PrePrint = (Short[#, 3] &)},
 (* end of Step 14 *)
 
  Print["Saving checkpoint at step 14"]
- checkpointSave["s14"];
+ savePath = FileNameJoin[{ckptDir, "s14-checkpoint.mx"}];
 
-(* new script before Step 14 *)
-(* If[!checkpointLoad["s14"], Print["Missing checkpoint."]; Quit[1]]; *)
+ keepNames = Select[
+  Names["Global`*"],
+  ! StringMatchQ[#, "In*"|"Out*"|"$*"|"*Preview*"|"g*"|"*memQ*"|"*distFun*"|"*sizeFun*"] &
+ ];
+ syms = ToExpression /@ keepNames;
+
+ Block[{$HistoryLength = 0},              (* avoid huge In/Out history *)
+  DumpSave[savePath, syms]               (* pass the SYMBOL LIST *)
+ ];
+ Print["Saved checkpoint at step 14"]
+
+ ]; (* step 14 : Block[{$PrePrint = (Short[#, 3] &)}, *)
+
 (* ############################################################ *)
-
-
-
-]  (* end Block *)
 
 (* ::Input::Initialization:: *)
 
-tagCounts=Tally[elemTags]//SortBy[First];
-fractions=Association@Map[Function[{pair},pair[[1]]->N[pair[[2]]/nElem]],tagCounts];
-{nElem,tagCounts,fractions}
